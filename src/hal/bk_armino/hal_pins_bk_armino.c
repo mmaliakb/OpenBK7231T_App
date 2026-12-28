@@ -101,6 +101,7 @@ int HAL_PIN_ReadDigitalInput(int index)
 
 void HAL_PIN_Setup_Input_Pullup(int index)
 {
+	bk_gpio_disable_output(index);
 	bk_gpio_enable_input(index);
 	bk_gpio_enable_pull(index);
 	bk_gpio_pull_up(index);
@@ -109,6 +110,7 @@ void HAL_PIN_Setup_Input_Pullup(int index)
 
 void HAL_PIN_Setup_Input_Pulldown(int index)
 {
+	bk_gpio_disable_output(index);
 	bk_gpio_enable_input(index);
 	bk_gpio_enable_pull(index);
 	bk_gpio_pull_down(index);
@@ -117,6 +119,7 @@ void HAL_PIN_Setup_Input_Pulldown(int index)
 
 void HAL_PIN_Setup_Input(int index)
 {
+	bk_gpio_disable_output(index);
 	bk_gpio_enable_input(index);
 	bk_gpio_disable_pull(index);
 	return;
@@ -124,6 +127,7 @@ void HAL_PIN_Setup_Input(int index)
 
 void HAL_PIN_Setup_Output(int index)
 {
+	bk_gpio_disable_input(index);
 	bk_gpio_enable_output(index);
 	bk_gpio_enable_pull(index);
 	bk_gpio_pull_up(index);
