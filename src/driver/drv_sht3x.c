@@ -156,36 +156,78 @@ commandResult_t SHT3X_MeasurePer(const void* context, const char* cmd, const cha
 	SHT3X_MeasurePercmd();
 	return CMD_RES_OK;
 }
+static uint8_t sht_crc8(const uint8_t* data, int len) {
+	uint8_t crc = 0xFF;
+	for (int i = 0; i < len; i++) {
+		crc ^= data[i];
+		for (int b = 0; b < 8; b++) {
+			crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x31) : (uint8_t)(crc << 1);
+		}
+	}
+	return crc;
+}
+
 void SHT3X_Measurecmd() {
+	int is_sht4x = 0;
 #if WINDOWS
 	// TODO: values for simulator so I can test SHT30 
 	// on my Windows machine
 	g_temp = 23.4f;
 	g_humid = 56.7f;
 #else
-	uint8_t buff[6];
+	uint8_t buff[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 	unsigned int th, tl, hh, hl;
-
-	Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR);
-	// no clock stretching
-	Soft_I2C_WriteByte(&g_softI2C, 0x24);
-	// medium repeteability
-	Soft_I2C_WriteByte(&g_softI2C, 0x16);
+	bool a0 = Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR);
+	bool a1 = Soft_I2C_WriteByte(&g_softI2C, 0x24);
+	bool a2 = Soft_I2C_WriteByte(&g_softI2C, 0x16);
 	Soft_I2C_Stop(&g_softI2C);
 
 	rtos_delay_milliseconds(20);	//give the sensor time to do the conversion
 
-	Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR | 1);
+	bool ar = Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR | 1);
 	Soft_I2C_ReadBytes(&g_softI2C, buff, 6);
 	Soft_I2C_Stop(&g_softI2C);
+
+	int all_ff = (buff[0] == 0xFF && buff[1] == 0xFF && buff[3] == 0xFF && buff[4] == 0xFF);
+	if (!a0 || !a1 || !a2 || !ar || all_ff) {
+		uint8_t b4[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+		bool s4_0 = Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR);
+		bool s4_1 = Soft_I2C_WriteByte(&g_softI2C, 0xFD);
+		Soft_I2C_Stop(&g_softI2C);
+		rtos_delay_milliseconds(15);
+		bool s4_r = Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR | 1);
+		Soft_I2C_ReadBytes(&g_softI2C, b4, 6);
+		Soft_I2C_Stop(&g_softI2C);
+		int b4_ff = (b4[0] == 0xFF && b4[1] == 0xFF && b4[3] == 0xFF && b4[4] == 0xFF);
+		addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SHT3X ack=%d%d%d/%d raw=%02X%02X%02X%02X%02X%02X | SHT4X ack=%d%d/%d raw=%02X%02X%02X%02X%02X%02X",
+			a0, a1, a2, ar, buff[0], buff[1], buff[2], buff[3], buff[4], buff[5],
+			s4_0, s4_1, s4_r, b4[0], b4[1], b4[2], b4[3], b4[4], b4[5]);
+		if (s4_0 && s4_1 && s4_r && !b4_ff) {
+			int crc_ok = (sht_crc8(b4, 2) == b4[2]) && (sht_crc8(b4 + 3, 2) == b4[5]);
+			if (crc_ok) {
+				for (int i = 0; i < 6; i++) buff[i] = b4[i];
+				is_sht4x = 1;
+			}
+			else {
+				addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SHT4X CRC mismatch!");
+			}
+		}
+	}
 
 	th = buff[0];
 	tl = buff[1];
 	hh = buff[3];
 	hl = buff[4];
 
-	g_temp = 175 * ((th * 256 + tl) / 65535.0) - 45.0;
-	g_humid = 100 * ((hh * 256 + hl) / 65535.0);
+	g_temp = 175.0f * ((th * 256 + tl) / 65535.0f) - 45.0f;
+	if (is_sht4x) {
+		g_humid = 125.0f * ((hh * 256 + hl) / 65535.0f) - 6.0f;
+		if (g_humid < 0.0f) g_humid = 0.0f;
+		if (g_humid > 100.0f) g_humid = 100.0f;
+	}
+	else {
+		g_humid = 100.0f * ((hh * 256 + hl) / 65535.0f);
+	}
 #endif
 
 	g_temp = (int)((g_temp + g_caltemp) * 10.0) / 10.0f;
@@ -196,7 +238,7 @@ void SHT3X_Measurecmd() {
 	CHANNEL_Set(channel_temp, (int)(g_temp * 10), 0);
 	CHANNEL_Set(channel_humid, (int)(g_humid), 0);
 
-	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SHT3X_Measure: Temperature:%.1fC Humidity:%.0f%%", g_temp, g_humid);
+	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "%s_Measure: Temperature:%.1fC Humidity:%.0f%%", is_sht4x ? "SHT4X" : "SHT3X", g_temp, g_humid);
 
 }
 
@@ -224,15 +266,25 @@ commandResult_t SHT3X_StopPerCmd(const void* context, const char* cmd, const cha
 
 void SHT3X_GetStatus()
 {
-	uint8_t status[2];
-	Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR);
-	Soft_I2C_WriteByte(&g_softI2C, 0xf3);			//Get Status should be 00000xxxxx00x0x0
-	Soft_I2C_WriteByte(&g_softI2C, 0x2d);          //Cheksum/Cmd_status/x/reset/res*5/Talert/RHalert/x/Heater/x/Alert
+	uint8_t status[2] = { 0xFF, 0xFF };
+	bool a0 = Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR);
+	bool a1 = Soft_I2C_WriteByte(&g_softI2C, 0xf3);
+	bool a2 = Soft_I2C_WriteByte(&g_softI2C, 0x2d);
 	Soft_I2C_Stop(&g_softI2C);
-	Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR | 1);
+	bool ar = Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR | 1);
 	Soft_I2C_ReadBytes(&g_softI2C, status, 2);
 	Soft_I2C_Stop(&g_softI2C);
-	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SHT : Status: %02X %02X", status[0], status[1]);
+	uint8_t sn[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+	bool s0 = Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR);
+	bool s1 = Soft_I2C_WriteByte(&g_softI2C, 0x89);
+	Soft_I2C_Stop(&g_softI2C);
+	rtos_delay_milliseconds(2);
+	bool sr = Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR | 1);
+	Soft_I2C_ReadBytes(&g_softI2C, sn, 6);
+	Soft_I2C_Stop(&g_softI2C);
+	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SHT : Status ack=%d%d%d/%d %02X %02X | SHT4X SN ack=%d%d/%d %02X%02X%02X%02X%02X%02X",
+		a0, a1, a2, ar, status[0], status[1],
+		s0, s1, sr, sn[0], sn[1], sn[2], sn[3], sn[4], sn[5]);
 }
 commandResult_t SHT3X_GetStatusCmd(const void* context, const char* cmd, const char* args, int cmdFlags)
 {
