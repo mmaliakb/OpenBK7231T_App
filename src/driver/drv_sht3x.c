@@ -20,6 +20,25 @@ static float g_temp = 0.0, g_humid = 0.0, g_caltemp = 0.0, g_calhum = 0.0;
 static bool g_shtper = false;
 static softI2C_t g_softI2C;
 static bool g_is_sht4x = false;
+static bool g_lcd_ok = false;
+static bool g_lcd_unit_f = false;
+
+#define BL55073_I2C_ADDR (0x3E << 1)
+
+// Segment bit mapping for Novato WSN-01P (SL55073 / BL55073):
+// b0=a(0x01), b1=b(0x02), b2=c(0x04), b3=d(0x08), b4=extra(0x10), b5=f(0x20), b6=g(0x40), b7=e(0x80)
+static const uint8_t g_lcd_digits[10] = {
+	0xAF, // 0
+	0x06, // 1
+	0xCB, // 2
+	0x4F, // 3
+	0x66, // 4
+	0x6D, // 5
+	0xED, // 6
+	0x07, // 7
+	0xEF, // 8
+	0x6F, // 9
+};
 
 static uint8_t sht_crc8(const uint8_t* data, int len) {
 	uint8_t crc = 0xFF;
@@ -43,6 +62,100 @@ static bool sht4x_probe_serial(uint8_t sn[6]) {
 	Soft_I2C_Stop(&g_softI2C);
 	if (!sr) return false;
 	return (sht_crc8(sn, 2) == sn[2]) && (sht_crc8(sn + 3, 2) == sn[5]);
+}
+
+static bool bl55073_init(void) {
+	static const uint8_t init_seq[6] = { 0xEA, 0xD8, 0xBC, 0xF0, 0xFC, 0x00 };
+	bool ok = Soft_I2C_Start(&g_softI2C, BL55073_I2C_ADDR);
+	if (!ok) {
+		Soft_I2C_Stop(&g_softI2C);
+		return false;
+	}
+	for (int i = 0; i < 6; i++) {
+		if (!Soft_I2C_WriteByte(&g_softI2C, init_seq[i])) {
+			ok = false;
+			break;
+		}
+	}
+	Soft_I2C_Stop(&g_softI2C);
+	return ok;
+}
+
+static void bl55073_update(float temp_c, float hum) {
+	if (!g_lcd_ok) return;
+	uint8_t ram[18];
+	for (int i = 0; i < 18; i++) ram[i] = 0x00;
+
+	// Byte 5: unit (0x0A = deg C, 0x0C = deg F)
+	ram[5] = g_lcd_unit_f ? 0x0C : 0x0A;
+
+	// Byte 6: Wi-Fi + connected (0x0F) + battery (0xF0)
+	ram[6] = 0xF0 | (Main_HasWiFiConnected() ? 0x0F : 0x00);
+
+	// Temperature (in C or F)
+	float tv = g_lcd_unit_f ? (temp_c * 1.8f + 32.0f) : temp_c;
+	int ti = (int)(tv * 10.0f + (tv >= 0.0f ? 0.5f : -0.5f));
+	bool neg = (ti < 0);
+	int ati = neg ? -ti : ti;
+	if (ati > 1999) ati = 1999;
+
+	int hundreds = ati / 1000;
+	int tens = (ati / 100) % 10;
+	int ones = (ati / 10) % 10;
+	int tenths = ati % 10;
+
+	uint8_t b7 = 0;
+	if (hundreds >= 1) b7 |= 0x10; // '1' hundreds segment
+	if (tens > 0 || hundreds > 0) b7 |= g_lcd_digits[tens];
+	else if (neg) b7 |= 0x40; // minus sign in tens slot for -9.9..-0.1
+
+	ram[7] = b7;
+	ram[8] = g_lcd_digits[ones] | 0x10;   // thermometer icon
+	ram[9] = g_lcd_digits[tenths] | 0x10; // decimal point
+
+	// Humidity (0.0 .. 99.9%)
+	int hi = (int)(hum * 10.0f + 0.5f);
+	if (hi < 0) hi = 0;
+	if (hi > 999) hi = 999;
+
+	int h_tens = (hi / 100) % 10;
+	int h_ones = (hi / 10) % 10;
+	int h_tenths = hi % 10;
+
+	ram[10] = (hi >= 100 ? g_lcd_digits[h_tens] : 0x00) | 0x10; // droplet icon
+	ram[11] = g_lcd_digits[h_ones];
+	ram[12] = g_lcd_digits[h_tenths] | 0x10; // decimal point
+
+	// Byte 13: % (0x10), WET (0x20), COMFORT (0x40), DRY (0x80)
+	uint8_t b13 = 0x10;
+	if (hum < 40.0f) b13 |= 0x80;
+	else if (hum <= 60.0f) b13 |= 0x40;
+	else b13 |= 0x20;
+	ram[13] = b13;
+
+	Soft_I2C_Start(&g_softI2C, BL55073_I2C_ADDR);
+	Soft_I2C_WriteByte(&g_softI2C, 0x00); // ADSET 0x00
+	for (int i = 0; i < 18; i++) {
+		Soft_I2C_WriteByte(&g_softI2C, ram[i]);
+	}
+	Soft_I2C_Stop(&g_softI2C);
+}
+
+commandResult_t SHT3X_LCDUnitCmd(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	Tokenizer_TokenizeString(args, 0);
+	if (Tokenizer_GetArgsCount() >= 1) {
+		g_lcd_unit_f = (Tokenizer_GetArgInteger(0) != 0);
+	}
+	bl55073_update(g_temp, g_humid);
+	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "LCD unit: %s", g_lcd_unit_f ? "F" : "C");
+	return CMD_RES_OK;
+}
+
+commandResult_t SHT3X_LCDToggleUnitCmd(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	g_lcd_unit_f = !g_lcd_unit_f;
+	bl55073_update(g_temp, g_humid);
+	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "LCD unit toggled to: %s", g_lcd_unit_f ? "F" : "C");
+	return CMD_RES_OK;
 }
 
 commandResult_t SHT3X_I2CWCmd(const void* context, const char* cmd, const char* args, int cmdFlags) {
@@ -267,6 +380,8 @@ void SHT3X_Measurecmd() {
 	channel_humid = g_cfg.pins.channels2[g_softI2C.pin_data];
 	CHANNEL_Set(channel_temp, (int)(g_temp * 10), 0);
 	CHANNEL_Set(channel_humid, (int)(g_humid), 0);
+
+	bl55073_update(g_temp, g_humid);
 
 	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "%s_Measure: Temperature:%.1fC Humidity:%.1f%%", g_is_sht4x ? "SHT4X" : "SHT3X", g_temp, g_humid);
 
@@ -533,6 +648,8 @@ void SHT3X_Init() {
 		if (g_is_sht4x) {
 			addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "Detected Sensirion SHT4x! SN=%02X%02X%02X%02X", sn[0], sn[1], sn[3], sn[4]);
 		}
+		g_lcd_ok = bl55073_init();
+		addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "BL55073 LCD init: %s", g_lcd_ok ? "OK" : "not found");
 	}
 
 	SHT3X_GetStatus();
@@ -594,6 +711,8 @@ void SHT3X_Init() {
 	//cmddetail:"examples":"SHT_SetAlert 30 10 80 20"}
 	CMD_RegisterCommand("SHT_SetAlert", SHT3X_SetAlertCmd, NULL);
 	CMD_RegisterCommand("SHT_I2CW", SHT3X_I2CWCmd, NULL);
+	CMD_RegisterCommand("LCD_Unit", SHT3X_LCDUnitCmd, NULL);
+	CMD_RegisterCommand("LCD_ToggleUnit", SHT3X_LCDToggleUnitCmd, NULL);
 }
 void SHT3X_OnEverySecond()
 {
