@@ -18,6 +18,7 @@
 static byte channel_temp = 0, channel_humid = 0, g_sht_secondsUntilNextMeasurement = 1, g_sht_secondsBetweenMeasurements = 10;
 static float g_temp = 0.0, g_humid = 0.0, g_caltemp = 0.0, g_calhum = 0.0;
 static bool g_shtper = false;
+static softI2C_t g_softI2C;
 static bool g_is_sht4x = false;
 
 static uint8_t sht_crc8(const uint8_t* data, int len) {
@@ -43,7 +44,6 @@ static bool sht4x_probe_serial(uint8_t sn[6]) {
 	if (!sr) return false;
 	return (sht_crc8(sn, 2) == sn[2]) && (sht_crc8(sn + 3, 2) == sn[5]);
 }
-static softI2C_t g_softI2C;
 
 
 commandResult_t SHT3X_Calibrate(const void* context, const char* cmd, const char* args, int cmdFlags) {
