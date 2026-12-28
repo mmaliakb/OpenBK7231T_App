@@ -1293,7 +1293,7 @@ static driver_t g_drivers[] = {
 	SHT3X_Init,                              // Init
 	SHT3X_OnEverySecond,                     // onEverySecond
 	SHT3X_AppendInformationToHTTPIndexPage,  // appendInformationToHTTPIndexPage
-	NULL,                                    // runQuickTick
+	SHT3X_RunQuickTick,                      // runQuickTick
 	SHT3X_StopDriver,                        // stopFunction
 	NULL,                                    // onChannelChanged
 	NULL,                                    // onHassDiscovery
