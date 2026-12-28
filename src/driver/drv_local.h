@@ -161,6 +161,7 @@ void SHT3X_Init();
 void SHT3X_AppendInformationToHTTPIndexPage(http_request_t *request, int bPreState);
 void SHT3X_OnEverySecond();
 void SHT3X_StopDriver();
+void SHT3X_RunQuickTick();
 
 void AHT2X_Init();
 void AHT2X_AppendInformationToHTTPIndexPage(http_request_t *request, int bPreState);
