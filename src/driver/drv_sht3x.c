@@ -45,6 +45,26 @@ static bool sht4x_probe_serial(uint8_t sn[6]) {
 	return (sht_crc8(sn, 2) == sn[2]) && (sht_crc8(sn + 3, 2) == sn[5]);
 }
 
+commandResult_t SHT3X_I2CWCmd(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	Tokenizer_TokenizeString(args, 0);
+	int cnt = Tokenizer_GetArgsCount();
+	if (cnt < 2) return CMD_RES_NOT_ENOUGH_ARGUMENTS;
+	uint8_t addr = (uint8_t)Tokenizer_GetArgInteger(0);
+	char acks[64];
+	int ai = 0;
+	bool ok = Soft_I2C_Start(&g_softI2C, (uint8_t)(addr << 1));
+	acks[ai++] = ok ? '1' : '0';
+	for (int i = 1; i < cnt && ai < 62; i++) {
+		uint8_t b = (uint8_t)Tokenizer_GetArgInteger(i);
+		bool a = Soft_I2C_WriteByte(&g_softI2C, b);
+		acks[ai++] = a ? '1' : '0';
+	}
+	acks[ai] = 0;
+	Soft_I2C_Stop(&g_softI2C);
+	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "I2CW 0x%02X (%d bytes) ack=%s", addr, cnt - 1, acks);
+	return CMD_RES_OK;
+}
+
 
 commandResult_t SHT3X_Calibrate(const void* context, const char* cmd, const char* args, int cmdFlags) {
 
@@ -262,12 +282,11 @@ void SHT3X_StopDriver() {
 	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "%s: Stopping Driver and reset sensor", g_is_sht4x ? "SHT4X" : "SHT3X");
 	if (g_is_sht4x) {
 		Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR);
-		Soft_I2C_WriteByte(&g_softI2C, 0x94); // SHT4x soft reset
+		Soft_I2C_WriteByte(&g_softI2C, 0x94);
 		Soft_I2C_Stop(&g_softI2C);
 	}
 	else {
 		SHT3X_StopPer();
-		// Reset the sensor
 		Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR);
 		Soft_I2C_WriteByte(&g_softI2C, 0x30);
 		Soft_I2C_WriteByte(&g_softI2C, 0xA2);
@@ -574,6 +593,7 @@ void SHT3X_Init() {
 	//cmddetail:"fn":"SHT3X_SetAlertCmd","file":"driver/drv_sht3x.c","requires":"all",
 	//cmddetail:"examples":"SHT_SetAlert 30 10 80 20"}
 	CMD_RegisterCommand("SHT_SetAlert", SHT3X_SetAlertCmd, NULL);
+	CMD_RegisterCommand("SHT_I2CW", SHT3X_I2CWCmd, NULL);
 }
 void SHT3X_OnEverySecond()
 {
