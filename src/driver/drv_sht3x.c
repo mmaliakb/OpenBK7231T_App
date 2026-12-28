@@ -673,6 +673,8 @@ void SHT3X_Init() {
 		}
 		g_lcd_ok = bl55073_init();
 		addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "BL55073 LCD init: %s", g_lcd_ok ? "OK" : "not found");
+		HAL_PIN_Setup_Input_Pulldown(32); // SW1 right button (active-HIGH 3.3V)
+		HAL_PIN_Setup_Input_Pulldown(34); // SW2 left button (active-HIGH 3.3V)
 	}
 
 	SHT3X_GetStatus();
@@ -754,6 +756,44 @@ void SHT3X_OnEverySecond()
 	}
 	if (g_sht_secondsUntilNextMeasurement > 0) {
 		g_sht_secondsUntilNextMeasurement--;
+	}
+}
+
+
+static uint8_t g_sw1_cnt = 0;
+static uint8_t g_sw2_cnt = 0;
+static bool g_sw1_latched = false;
+static bool g_sw2_latched = false;
+
+void SHT3X_RunQuickTick()
+{
+	// SW1 (P32, right button, active-HIGH): toggle C / F on LCD
+	if (HAL_PIN_ReadDigitalInput(32)) {
+		if (g_sw1_cnt < 3) g_sw1_cnt++;
+		if (g_sw1_cnt >= 2 && !g_sw1_latched) {
+			g_sw1_latched = true;
+			g_lcd_unit_f = !g_lcd_unit_f;
+			bl55073_update(g_temp, g_humid);
+			addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SW1(P32) -> LCD unit %s", g_lcd_unit_f ? "F" : "C");
+		}
+	}
+	else {
+		g_sw1_cnt = 0;
+		g_sw1_latched = false;
+	}
+
+	// SW2 (P34, left button, active-HIGH): trigger immediate measurement + LCD refresh
+	if (HAL_PIN_ReadDigitalInput(34)) {
+		if (g_sw2_cnt < 3) g_sw2_cnt++;
+		if (g_sw2_cnt >= 2 && !g_sw2_latched) {
+			g_sw2_latched = true;
+			addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SW2(P34) -> manual measure");
+			SHT3X_Measurecmd();
+		}
+	}
+	else {
+		g_sw2_cnt = 0;
+		g_sw2_latched = false;
 	}
 }
 
