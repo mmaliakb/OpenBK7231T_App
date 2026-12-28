@@ -158,6 +158,29 @@ commandResult_t SHT3X_LCDToggleUnitCmd(const void* context, const char* cmd, con
 	return CMD_RES_OK;
 }
 
+commandResult_t SHT3X_GpioSnapCmd(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	Tokenizer_TokenizeString(args, 0);
+	int mode = (Tokenizer_GetArgsCount() >= 1) ? Tokenizer_GetArgInteger(0) : 0;
+	if (mode == 1 || mode == 2 || mode == 3) {
+		for (int i = 2; i < 48; i++) {
+			if (i == 10 || i == 11) continue;
+			if (mode == 1) HAL_PIN_Setup_Input_Pullup(i);
+			else if (mode == 2) HAL_PIN_Setup_Input_Pulldown(i);
+			else HAL_PIN_Setup_Input(i);
+		}
+		rtos_delay_milliseconds(10);
+	}
+	uint32_t lo = 0;
+	uint32_t hi = 0;
+	for (int i = 0; i < 48; i++) {
+		int v = HAL_PIN_ReadDigitalInput(i) ? 1 : 0;
+		if (i < 32) { if (v) lo |= (1U << i); }
+		else { if (v) hi |= (1U << (i - 32)); }
+	}
+	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "GSNAP m=%d lo=%08X hi=%04X", mode, lo, hi);
+	return CMD_RES_OK;
+}
+
 commandResult_t SHT3X_I2CWCmd(const void* context, const char* cmd, const char* args, int cmdFlags) {
 	Tokenizer_TokenizeString(args, 0);
 	int cnt = Tokenizer_GetArgsCount();
@@ -713,6 +736,7 @@ void SHT3X_Init() {
 	CMD_RegisterCommand("SHT_I2CW", SHT3X_I2CWCmd, NULL);
 	CMD_RegisterCommand("LCD_Unit", SHT3X_LCDUnitCmd, NULL);
 	CMD_RegisterCommand("LCD_ToggleUnit", SHT3X_LCDToggleUnitCmd, NULL);
+	CMD_RegisterCommand("SHT_GpioSnap", SHT3X_GpioSnapCmd, NULL);
 }
 void SHT3X_OnEverySecond()
 {
