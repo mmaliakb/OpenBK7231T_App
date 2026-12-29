@@ -9,8 +9,12 @@
 #include "drv_uart.h"
 #include "../httpserver/new_http.h"
 #include "../hal/hal_pins.h"
+#include "../hal/hal_adc.h"
 
 #include "drv_sht3x.h"
+
+extern unsigned int g_deltaTimeMS;
+extern void HAL_DisableEnhancedFastConnect();
 
 
 #define SHT3X_I2C_ADDR (0x44 << 1)
@@ -23,9 +27,20 @@ static bool g_is_sht4x = false;
 static bool g_lcd_ok = false;
 static bool g_lcd_unit_f = false;
 
+// Battery monitoring (P2 = MOSFET enable, P24 = 1/2 VBAT divider ADC)
+static int g_bat_adc = 0;
+static int g_bat_mv = 4500;
+static int g_bat_pct = 100;
+static int g_bat_timer_s = 0;
+
+// LCD Wi-Fi icon blink states & dual-button 5s Wi-Fi AP reset state machine
+static bool g_combo_blinking = false;
+static bool g_wifi_blink_phase = false;
+static bool g_ap_blink_phase = false;
+
 #define BL55073_I2C_ADDR (0x3E << 1)
 
-// Segment bit mapping for Novato WSN-01P (SL55073 / BL55073):
+// Segment bit mapping for Novato WSN-01P / MeraSense (SL55073 / BL55073):
 // b0=a(0x01), b1=b(0x02), b2=c(0x04), b3=d(0x08), b4=extra(0x10), b5=f(0x20), b6=g(0x40), b7=e(0x80)
 static const uint8_t g_lcd_digits[10] = {
 	0xAF, // 0
@@ -64,15 +79,35 @@ static bool sht4x_probe_serial(uint8_t sn[6]) {
 	return (sht_crc8(sn, 2) == sn[2]) && (sht_crc8(sn + 3, 2) == sn[5]);
 }
 
-static bool bl55073_init(void) {
-	static const uint8_t init_seq[6] = { 0xEA, 0xD8, 0xBC, 0xF0, 0xFC, 0x00 };
+static void merasense_read_battery(void) {
+	HAL_PIN_Setup_Output(2);
+	HAL_PIN_SetOutputValue(2, 1);
+	rtos_delay_milliseconds(6);
+	int raw = HAL_ADC_Read(24);
+	HAL_PIN_SetOutputValue(2, 0);
+	if (raw > 100) {
+		g_bat_adc = raw;
+		g_bat_mv = (raw * 4500) / 3071;
+		int pct = ((raw - 2250) * 100) / (2980 - 2250);
+		if (pct < 0) pct = 0;
+		if (pct > 100) pct = 100;
+		g_bat_pct = pct;
+		CHANNEL_Set(2, g_bat_pct, 0);
+	}
+}
+
+static bool bl55073_init(bool send_reset) {
+	static const uint8_t init_full[6] = { 0xEA, 0xD8, 0xBC, 0xF0, 0xFC, 0x00 };
+	static const uint8_t init_warm[5] = { 0xD8, 0xBC, 0xF0, 0xFC, 0x00 };
+	const uint8_t* seq = send_reset ? init_full : init_warm;
+	int len = send_reset ? 6 : 5;
 	bool ok = Soft_I2C_Start(&g_softI2C, BL55073_I2C_ADDR);
 	if (!ok) {
 		Soft_I2C_Stop(&g_softI2C);
 		return false;
 	}
-	for (int i = 0; i < 6; i++) {
-		if (!Soft_I2C_WriteByte(&g_softI2C, init_seq[i])) {
+	for (int i = 0; i < len; i++) {
+		if (!Soft_I2C_WriteByte(&g_softI2C, seq[i])) {
 			ok = false;
 			break;
 		}
@@ -89,8 +124,24 @@ static void bl55073_update(float temp_c, float hum) {
 	// Byte 5: unit (0x0A = deg C, 0x0C = deg F)
 	ram[5] = g_lcd_unit_f ? 0x0C : 0x0A;
 
-	// Byte 6: Wi-Fi + connected (0x0F) + battery (0xF0)
-	ram[6] = 0xF0 | (Main_HasWiFiConnected() ? 0x0F : 0x00);
+	// Byte 6 upper nibble: battery outline (0x80) + 3 bars (0x10, 0x20, 0x40)
+	uint8_t bat_bits = 0x80;
+	if (g_bat_pct >= 70) bat_bits = 0xF0;
+	else if (g_bat_pct >= 40) bat_bits = 0xB0;
+	else if (g_bat_pct >= 15) bat_bits = 0x90;
+
+	// Byte 6 lower nibble: Wi-Fi + link icon (0x0F)
+	uint8_t wifi_bits = 0x00;
+	if (g_combo_blinking) {
+		wifi_bits = g_wifi_blink_phase ? 0x0F : 0x00;
+	}
+	else if (Main_IsOpenAccessPointMode()) {
+		wifi_bits = g_ap_blink_phase ? 0x0F : 0x00;
+	}
+	else if (Main_HasWiFiConnected()) {
+		wifi_bits = 0x0F;
+	}
+	ram[6] = bat_bits | wifi_bits;
 
 	// Temperature (in C or F)
 	float tv = g_lcd_unit_f ? (temp_c * 1.8f + 32.0f) : temp_c;
@@ -141,6 +192,36 @@ static void bl55073_update(float temp_c, float hum) {
 	Soft_I2C_Stop(&g_softI2C);
 }
 
+static void merasense_wifi_reset_to_ap(void) {
+	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "MeraSense: 5s dual-button Wi-Fi reset -> AP setup mode!");
+	if (g_lcd_ok) {
+		g_combo_blinking = false;
+		bl55073_update(g_temp, g_humid);
+		Soft_I2C_Start(&g_softI2C, BL55073_I2C_ADDR);
+		Soft_I2C_WriteByte(&g_softI2C, 0xF2); // BL55073 hardware blink confirmation
+		Soft_I2C_Stop(&g_softI2C);
+	}
+	CFG_SetWiFiSSID("");
+	CFG_SetWiFiPass("");
+	CFG_SetWiFiSSID2("");
+	CFG_SetWiFiPass2("");
+	HAL_DisableEnhancedFastConnect();
+	CFG_Save_IfThereArePendingChanges();
+	RESET_ScheduleModuleReset(1);
+}
+
+commandResult_t SHT3X_WiFiResetAPCmd(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	merasense_wifi_reset_to_ap();
+	return CMD_RES_OK;
+}
+
+commandResult_t SHT3X_MeasureBatCmd(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	merasense_read_battery();
+	bl55073_update(g_temp, g_humid);
+	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "Battery: %d%% (%d mV, adc=%d)", g_bat_pct, g_bat_mv, g_bat_adc);
+	return CMD_RES_OK;
+}
+
 commandResult_t SHT3X_LCDUnitCmd(const void* context, const char* cmd, const char* args, int cmdFlags) {
 	Tokenizer_TokenizeString(args, 0);
 	if (Tokenizer_GetArgsCount() >= 1) {
@@ -155,29 +236,6 @@ commandResult_t SHT3X_LCDToggleUnitCmd(const void* context, const char* cmd, con
 	g_lcd_unit_f = !g_lcd_unit_f;
 	bl55073_update(g_temp, g_humid);
 	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "LCD unit toggled to: %s", g_lcd_unit_f ? "F" : "C");
-	return CMD_RES_OK;
-}
-
-commandResult_t SHT3X_GpioSnapCmd(const void* context, const char* cmd, const char* args, int cmdFlags) {
-	Tokenizer_TokenizeString(args, 0);
-	int mode = (Tokenizer_GetArgsCount() >= 1) ? Tokenizer_GetArgInteger(0) : 0;
-	if (mode == 1 || mode == 2 || mode == 3) {
-		for (int i = 2; i < 48; i++) {
-			if (i == 10 || i == 11) continue;
-			if (mode == 1) HAL_PIN_Setup_Input_Pullup(i);
-			else if (mode == 2) HAL_PIN_Setup_Input_Pulldown(i);
-			else HAL_PIN_Setup_Input(i);
-		}
-		rtos_delay_milliseconds(10);
-	}
-	uint32_t lo = 0;
-	uint32_t hi = 0;
-	for (int i = 0; i < 48; i++) {
-		int v = HAL_PIN_ReadDigitalInput(i) ? 1 : 0;
-		if (i < 32) { if (v) lo |= (1U << i); }
-		else { if (v) hi |= (1U << (i - 32)); }
-	}
-	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "GSNAP m=%d lo=%08X hi=%04X", mode, lo, hi);
 	return CMD_RES_OK;
 }
 
@@ -339,8 +397,6 @@ commandResult_t SHT3X_MeasurePer(const void* context, const char* cmd, const cha
 }
 void SHT3X_Measurecmd() {
 #if WINDOWS
-	// TODO: values for simulator so I can test SHT30 
-	// on my Windows machine
 	g_temp = 23.4f;
 	g_humid = 56.7f;
 #else
@@ -351,7 +407,7 @@ void SHT3X_Measurecmd() {
 		bool a0 = Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR);
 		bool a1 = Soft_I2C_WriteByte(&g_softI2C, 0xFD); // SHT4x high-precision single shot
 		Soft_I2C_Stop(&g_softI2C);
-		rtos_delay_milliseconds(15); // max 8.3ms
+		rtos_delay_milliseconds(15);
 		bool ar = Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR | 1);
 		Soft_I2C_ReadBytes(&g_softI2C, buff, 6);
 		Soft_I2C_Stop(&g_softI2C);
@@ -374,14 +430,10 @@ void SHT3X_Measurecmd() {
 	}
 	else {
 		Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR);
-		// no clock stretching
 		Soft_I2C_WriteByte(&g_softI2C, 0x24);
-		// medium repeteability
 		Soft_I2C_WriteByte(&g_softI2C, 0x16);
 		Soft_I2C_Stop(&g_softI2C);
-
-		rtos_delay_milliseconds(20);	//give the sensor time to do the conversion
-
+		rtos_delay_milliseconds(20);
 		Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR | 1);
 		Soft_I2C_ReadBytes(&g_softI2C, buff, 6);
 		Soft_I2C_Stop(&g_softI2C);
@@ -406,8 +458,7 @@ void SHT3X_Measurecmd() {
 
 	bl55073_update(g_temp, g_humid);
 
-	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "%s_Measure: Temperature:%.1fC Humidity:%.1f%%", g_is_sht4x ? "SHT4X" : "SHT3X", g_temp, g_humid);
-
+	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "%s_Measure: Temperature:%.1fC Humidity:%.1f%% Bat:%d%%", g_is_sht4x ? "SHT4X" : "SHT3X", g_temp, g_humid, g_bat_pct);
 }
 
 commandResult_t SHT3X_Measure(const void* context, const char* cmd, const char* args, int cmdFlags)
@@ -452,8 +503,8 @@ void SHT3X_GetStatus()
 	}
 	uint8_t status[2];
 	Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR);
-	Soft_I2C_WriteByte(&g_softI2C, 0xf3);			//Get Status should be 00000xxxxx00x0x0
-	Soft_I2C_WriteByte(&g_softI2C, 0x2d);          //Cheksum/Cmd_status/x/reset/res*5/Talert/RHalert/x/Heater/x/Alert
+	Soft_I2C_WriteByte(&g_softI2C, 0xf3);
+	Soft_I2C_WriteByte(&g_softI2C, 0x2d);
 	Soft_I2C_Stop(&g_softI2C);
 	Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR | 1);
 	Soft_I2C_ReadBytes(&g_softI2C, status, 2);
@@ -671,10 +722,12 @@ void SHT3X_Init() {
 		if (g_is_sht4x) {
 			addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "Detected Sensirion SHT4x! SN=%02X%02X%02X%02X", sn[0], sn[1], sn[3], sn[4]);
 		}
-		g_lcd_ok = bl55073_init();
+		g_lcd_ok = bl55073_init(true);
 		addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "BL55073 LCD init: %s", g_lcd_ok ? "OK" : "not found");
 		HAL_PIN_Setup_Input_Pulldown(32); // SW1 right button (active-HIGH 3.3V)
 		HAL_PIN_Setup_Input_Pulldown(34); // SW2 left button (active-HIGH 3.3V)
+		merasense_read_battery();
+		addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "Battery init: %d%% (%d mV, adc=%d)", g_bat_pct, g_bat_mv, g_bat_adc);
 	}
 
 	SHT3X_GetStatus();
@@ -738,10 +791,21 @@ void SHT3X_Init() {
 	CMD_RegisterCommand("SHT_I2CW", SHT3X_I2CWCmd, NULL);
 	CMD_RegisterCommand("LCD_Unit", SHT3X_LCDUnitCmd, NULL);
 	CMD_RegisterCommand("LCD_ToggleUnit", SHT3X_LCDToggleUnitCmd, NULL);
-	CMD_RegisterCommand("SHT_GpioSnap", SHT3X_GpioSnapCmd, NULL);
+	CMD_RegisterCommand("SHT_MeasureBat", SHT3X_MeasureBatCmd, NULL);
+	CMD_RegisterCommand("WiFi_ResetAP", SHT3X_WiFiResetAPCmd, NULL);
 }
 void SHT3X_OnEverySecond()
 {
+	g_bat_timer_s++;
+	if (g_bat_timer_s >= 60) {
+		g_bat_timer_s = 0;
+		merasense_read_battery();
+	}
+
+	if (Main_IsOpenAccessPointMode() && !g_combo_blinking) {
+		g_ap_blink_phase = !g_ap_blink_phase;
+		bl55073_update(g_temp, g_humid);
+	}
 
 	if (g_sht_secondsUntilNextMeasurement <= 0) {
 		if (g_shtper)
@@ -759,41 +823,83 @@ void SHT3X_OnEverySecond()
 	}
 }
 
-
-static uint8_t g_sw1_cnt = 0;
-static uint8_t g_sw2_cnt = 0;
-static bool g_sw1_latched = false;
-static bool g_sw2_latched = false;
+static uint8_t g_sw1_deb = 0;
+static uint8_t g_sw2_deb = 0;
+static uint32_t g_sw1_ms = 0;
+static uint32_t g_sw2_ms = 0;
+static uint32_t g_combo_ms = 0;
+static uint32_t g_combo_blink_ms = 0;
+static bool g_combo_active = false;
+static bool g_combo_done = false;
 
 void SHT3X_RunQuickTick()
 {
-	// SW1 (P32, right button, active-HIGH): toggle C / F on LCD
-	if (HAL_PIN_ReadDigitalInput(32)) {
-		if (g_sw1_cnt < 3) g_sw1_cnt++;
-		if (g_sw1_cnt >= 2 && !g_sw1_latched) {
-			g_sw1_latched = true;
-			g_lcd_unit_f = !g_lcd_unit_f;
-			bl55073_update(g_temp, g_humid);
-			addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SW1(P32) -> LCD unit %s", g_lcd_unit_f ? "F" : "C");
+	uint32_t dt = (g_deltaTimeMS > 0 && g_deltaTimeMS <= 250) ? g_deltaTimeMS : 25;
+
+	if (HAL_PIN_ReadDigitalInput(32)) { if (g_sw1_deb < 3) g_sw1_deb++; }
+	else { g_sw1_deb = 0; }
+	if (HAL_PIN_ReadDigitalInput(34)) { if (g_sw2_deb < 3) g_sw2_deb++; }
+	else { g_sw2_deb = 0; }
+
+	bool sw1_down = (g_sw1_deb >= 2);
+	bool sw2_down = (g_sw2_deb >= 2);
+
+	if (sw1_down && sw2_down) {
+		g_combo_active = true;
+		g_sw1_ms = 0;
+		g_sw2_ms = 0;
+		g_combo_ms += dt;
+
+		if (g_combo_ms >= 1000 && !g_combo_done) {
+			g_combo_blinking = true;
+			g_combo_blink_ms += dt;
+			if (g_combo_blink_ms >= 250) {
+				g_combo_blink_ms = 0;
+				g_wifi_blink_phase = !g_wifi_blink_phase;
+				bl55073_update(g_temp, g_humid);
+			}
 		}
-	}
-	else {
-		g_sw1_cnt = 0;
-		g_sw1_latched = false;
+		if (g_combo_ms >= 5000 && !g_combo_done) {
+			g_combo_done = true;
+			merasense_wifi_reset_to_ap();
+		}
+		return;
 	}
 
-	// SW2 (P34, left button, active-HIGH): trigger immediate measurement + LCD refresh
-	if (HAL_PIN_ReadDigitalInput(34)) {
-		if (g_sw2_cnt < 3) g_sw2_cnt++;
-		if (g_sw2_cnt >= 2 && !g_sw2_latched) {
-			g_sw2_latched = true;
-			addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SW2(P34) -> manual measure");
-			SHT3X_Measurecmd();
+	if (!sw1_down && !sw2_down) {
+		if (g_combo_blinking) {
+			g_combo_blinking = false;
+			bl55073_update(g_temp, g_humid);
 		}
+		if (!g_combo_active) {
+			if (g_sw1_ms >= 30 && g_sw1_ms < 2000) {
+				g_lcd_unit_f = !g_lcd_unit_f;
+				bl55073_update(g_temp, g_humid);
+				addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SW1(P32) release -> LCD unit %s", g_lcd_unit_f ? "F" : "C");
+			}
+			if (g_sw2_ms >= 30 && g_sw2_ms < 2000) {
+				addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SW2(P34) release -> manual measure + bat");
+				merasense_read_battery();
+				SHT3X_Measurecmd();
+			}
+		}
+		g_combo_active = false;
+		g_combo_done = false;
+		g_combo_ms = 0;
+		g_combo_blink_ms = 0;
+		g_sw1_ms = 0;
+		g_sw2_ms = 0;
+		return;
 	}
-	else {
-		g_sw2_cnt = 0;
-		g_sw2_latched = false;
+
+	// Exactly one button is currently held down
+	if (g_combo_blinking) {
+		g_combo_blinking = false;
+		bl55073_update(g_temp, g_humid);
+	}
+	if (!g_combo_active) {
+		if (sw1_down) g_sw1_ms += dt;
+		if (sw2_down) g_sw2_ms += dt;
 	}
 }
 
@@ -801,7 +907,7 @@ void SHT3X_AppendInformationToHTTPIndexPage(http_request_t* request, int bPreSta
 {
 	if(bPreState)
 		return;
-	hprintf255(request, "<h2>%s Temperature=%.1fC, Humidity=%.1f%%</h2>", g_is_sht4x ? "SHT4X" : "SHT3X", g_temp, g_humid);
+	hprintf255(request, "<h2>MeraSense (%s) Temp=%.1fC, Hum=%.1f%%, Bat=%d%% (%dmV)</h2>", g_is_sht4x ? "SHT4X" : "SHT3X", g_temp, g_humid, g_bat_pct, g_bat_mv);
 	if (channel_humid == channel_temp) {
 		hprintf255(request, "WARNING: You don't have configured target channels for temp and humid results, set the first and second channel index in Pins!");
 	}
