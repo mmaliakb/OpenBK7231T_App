@@ -15,6 +15,11 @@
 #include "../cmnds/cmd_public.h"
 
 #include "drv_sht3x.h"
+#if PLATFORM_ARMINO
+#include <modules/pm.h>
+#include <driver/aon_rtc.h>
+#include <driver/gpio.h>
+#endif
 
 extern unsigned int g_deltaTimeMS;
 extern void HAL_DisableEnhancedFastConnect();
@@ -50,6 +55,10 @@ static int g_ms_delta_t_x10 = 3;   // 0.3 C
 static int g_ms_delta_h_x10 = 20;  // 2.0 %
 static int g_ms_sleep_en = 0;      // Enabled in Faz 4 after Wi-Fi + Server URL configured
 static int g_ms_stay_awake_s = 0;
+static int g_ms_last_sent_t_x10 = -9999;
+static int g_ms_last_sent_h_x10 = -9999;
+static int g_ms_since_report_s = 0;
+static int g_ms_sleep_grace_s = 0;
 static bool g_ms_cfg_loaded = false;
 static bool g_ms_boot_pushed = false;
 static int g_ms_push_timer_s = 0;
@@ -473,6 +482,9 @@ static void merasense_push_now(const char* wake_reason) {
 
 	g_ms_push_busy = true;
 	g_ms_push_timer_s = 0;
+	g_ms_since_report_s = 0;
+	g_ms_last_sent_t_x10 = (int)(g_temp * 10.0f);
+	g_ms_last_sent_h_x10 = (int)(g_humid * 10.0f);
 	int rc = HTTPClient_Async_SendGeneric(req);
 	if (rc != 0) {
 		g_ms_push_busy = false;
@@ -524,6 +536,50 @@ commandResult_t MS_ConfigCmd(const void* context, const char* cmd, const char* a
 		g_ms_delta_t_x10 / 10, g_ms_delta_t_x10 % 10,
 		g_ms_delta_h_x10 / 10, g_ms_delta_h_x10 % 10, g_ms_sleep_en);
 	return CMD_RES_OK;
+}
+
+static void merasense_enter_smart_sleep(void) {
+#if PLATFORM_ARMINO
+	if (g_ms_check_sec < 15) return;
+	alarm_info_t ms_alarm = {
+		"ms_ps",
+		(rtc_tick_t)((uint32_t)(g_ms_check_sec * 1000) * AON_RTC_MS_TICK_CNT),
+		1,
+		NULL,
+		NULL
+	};
+	bk_alarm_unregister(AON_RTC_ID_1, ms_alarm.name);
+	bk_alarm_register(AON_RTC_ID_1, &ms_alarm);
+	bk_gpio_register_wakeup_source(32, GPIO_INT_TYPE_RISING_EDGE);
+	bk_gpio_register_wakeup_source(34, GPIO_INT_TYPE_RISING_EDGE);
+	bk_pm_wakeup_source_set(PM_WAKEUP_SOURCE_INT_RTC, NULL);
+	bk_pm_wakeup_source_set(PM_WAKEUP_SOURCE_INT_GPIO, NULL);
+	bk_pm_sleep_mode_set(PM_MODE_LOW_VOLTAGE);
+	// After waking from LOW_VOLTAGE sleep (RAM preserved, zero flash wear):
+	g_ms_since_report_s += g_ms_check_sec;
+	bl55073_init(false); // warm flicker-free LCD refresh
+	merasense_read_battery();
+	SHT3X_Measurecmd();
+
+	int cur_t = (int)(g_temp * 10.0f);
+	int cur_h = (int)(g_humid * 10.0f);
+	int dt = cur_t - g_ms_last_sent_t_x10; if (dt < 0) dt = -dt;
+	int dh = cur_h - g_ms_last_sent_h_x10; if (dh < 0) dh = -dh;
+
+	if (HAL_PIN_ReadDigitalInput(34)) {
+		g_ms_stay_awake_s = 30;
+		merasense_push_now("sw2");
+	}
+	else if (HAL_PIN_ReadDigitalInput(32)) {
+		g_lcd_unit_f = !g_lcd_unit_f;
+		merasense_save_cfg();
+		bl55073_update(g_temp, g_humid);
+		merasense_push_now("sw1");
+	}
+	else if (g_ms_since_report_s >= g_ms_report_sec || dt >= g_ms_delta_t_x10 || dh >= g_ms_delta_h_x10) {
+		merasense_push_now(g_ms_since_report_s >= g_ms_report_sec ? "heartbeat" : "delta");
+	}
+#endif
 }
 
 static void merasense_wifi_reset_to_ap(void) {
@@ -738,6 +794,16 @@ void SHT3X_Measurecmd() {
 	uint8_t buff[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 	unsigned int th, tl, hh, hl;
 
+	if (!g_is_sht4x) {
+		uint8_t sn_retry[6] = { 0 };
+		g_is_sht4x = sht4x_probe_serial(sn_retry);
+		if (g_is_sht4x) {
+			addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "Re-detected Sensirion SHT4x! SN=%02X%02X%02X%02X", sn_retry[0], sn_retry[1], sn_retry[3], sn_retry[4]);
+		}
+	}
+	if (!g_lcd_ok) {
+		g_lcd_ok = bl55073_init(true);
+	}
 	if (g_is_sht4x) {
 		bool a0 = Soft_I2C_Start(&g_softI2C, SHT3X_I2C_ADDR);
 		bool a1 = Soft_I2C_WriteByte(&g_softI2C, 0xFD); // SHT4x high-precision single shot
@@ -1053,12 +1119,18 @@ void SHT3X_Init() {
 
 	{
 		uint8_t sn[6] = { 0 };
-		g_is_sht4x = sht4x_probe_serial(sn);
+		for (int attempt = 0; attempt < 4 && !g_is_sht4x; attempt++) {
+			g_is_sht4x = sht4x_probe_serial(sn);
+			if (!g_is_sht4x) rtos_delay_milliseconds(15);
+		}
 		if (g_is_sht4x) {
 			addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "Detected Sensirion SHT4x! SN=%02X%02X%02X%02X", sn[0], sn[1], sn[3], sn[4]);
 		}
 		merasense_load_cfg();
-		g_lcd_ok = bl55073_init(true);
+		for (int attempt = 0; attempt < 3 && !g_lcd_ok; attempt++) {
+			g_lcd_ok = bl55073_init(true);
+			if (!g_lcd_ok) rtos_delay_milliseconds(10);
+		}
 		addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "BL55073 LCD init: %s", g_lcd_ok ? "OK" : "not found");
 		HAL_PIN_Setup_Input_Pulldown(32); // SW1 right button (active-HIGH 3.3V)
 		HAL_PIN_Setup_Input_Pulldown(34); // SW2 left button (active-HIGH 3.3V)
@@ -1157,8 +1229,19 @@ void SHT3X_OnEverySecond()
 			g_ms_boot_pushed = true;
 			merasense_push_now("boot");
 		}
-		else if (g_ms_push_timer_s >= 60) {
+		else if (!g_ms_sleep_en && g_ms_push_timer_s >= 60) {
 			merasense_push_now("timer");
+		}
+		if (g_ms_sleep_en && g_ms_boot_pushed && !g_ms_push_busy && g_ms_stay_awake_s <= 0 &&
+			!Main_IsOpenAccessPointMode() && g_ms_pending_ota[0] == 0) {
+			g_ms_sleep_grace_s++;
+			if (g_ms_sleep_grace_s >= 5) {
+				g_ms_sleep_grace_s = 0;
+				merasense_enter_smart_sleep();
+			}
+		}
+		else {
+			g_ms_sleep_grace_s = 0;
 		}
 	}
 
