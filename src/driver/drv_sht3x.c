@@ -10,6 +10,9 @@
 #include "../httpserver/new_http.h"
 #include "../hal/hal_pins.h"
 #include "../hal/hal_adc.h"
+#include "../httpclient/http_client.h"
+#include "../littlefs/our_lfs.h"
+#include "../cmnds/cmd_public.h"
 
 #include "drv_sht3x.h"
 
@@ -37,6 +40,143 @@ static int g_bat_timer_s = 0;
 static bool g_combo_blinking = false;
 static bool g_wifi_blink_phase = false;
 static bool g_ap_blink_phase = false;
+
+// MeraSense server push, Piggyback config sync & LittleFS persistence
+#define MS_CFG_FILE "ms_cfg.txt"
+static char g_ms_server_url[128] = "";
+static int g_ms_check_sec = 120;
+static int g_ms_report_sec = 900;
+static int g_ms_delta_t_x10 = 3;   // 0.3 C
+static int g_ms_delta_h_x10 = 20;  // 2.0 %
+static int g_ms_sleep_en = 0;      // Enabled in Faz 4 after Wi-Fi + Server URL configured
+static int g_ms_stay_awake_s = 0;
+static bool g_ms_cfg_loaded = false;
+static bool g_ms_boot_pushed = false;
+static int g_ms_push_timer_s = 0;
+static bool g_ms_push_busy = false;
+static char g_ms_resp_buf[512];
+static int g_ms_resp_len = 0;
+static char g_ms_pending_ota[160] = "";
+
+static int ms_parse_int_field(const char* json, const char* key, int* out) {
+	char pat[32];
+	snprintf(pat, sizeof(pat), "\"%s\":", key);
+	const char* p = strstr(json, pat);
+	if (!p) return 0;
+	p += strlen(pat);
+	while (*p == ' ' || *p == '\t') p++;
+	if (!((*p >= '0' && *p <= '9') || *p == '-')) return 0;
+	*out = atoi(p);
+	return 1;
+}
+
+static int ms_parse_float_x10(const char* json, const char* key, int* out) {
+	char pat[32];
+	snprintf(pat, sizeof(pat), "\"%s\":", key);
+	const char* p = strstr(json, pat);
+	if (!p) return 0;
+	p += strlen(pat);
+	while (*p == ' ' || *p == '\t') p++;
+	if (!((*p >= '0' && *p <= '9') || *p == '-')) return 0;
+	int neg = 0;
+	if (*p == '-') { neg = 1; p++; }
+	int whole = atoi(p);
+	while (*p >= '0' && *p <= '9') p++;
+	int frac = 0;
+	if (*p == '.') {
+		p++;
+		if (*p >= '0' && *p <= '9') frac = *p - '0';
+	}
+	int val = whole * 10 + frac;
+	*out = neg ? -val : val;
+	return 1;
+}
+
+static int ms_parse_str_field(const char* json, const char* key, char* out, int maxlen) {
+	char pat[32];
+	snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+	const char* p = strstr(json, pat);
+	if (!p) return 0;
+	p += strlen(pat);
+	int i = 0;
+	while (*p && *p != '"' && i < maxlen - 1) {
+		out[i++] = *p++;
+	}
+	out[i] = 0;
+	return 1;
+}
+
+static void merasense_save_cfg(void) {
+#if ENABLE_LITTLEFS
+	if (!lfs_present()) {
+		init_lfs(1);
+	}
+	if (!lfs_present()) return;
+	lfs_file_t f;
+	if (lfs_file_open(&lfs, &f, MS_CFG_FILE, LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC) >= 0) {
+		char buf[256];
+		int n = snprintf(buf, sizeof(buf),
+			"url=%s\nunitF=%d\ncheckSec=%d\nreportSec=%d\ndeltaTx10=%d\ndeltaHx10=%d\nsleepEn=%d\n",
+			g_ms_server_url, g_lcd_unit_f ? 1 : 0, g_ms_check_sec, g_ms_report_sec,
+			g_ms_delta_t_x10, g_ms_delta_h_x10, g_ms_sleep_en);
+		if (n > 0) lfs_file_write(&lfs, &f, buf, (lfs_size_t)n);
+		lfs_file_close(&lfs, &f);
+	}
+#endif
+}
+
+static void merasense_load_cfg(void) {
+	if (g_ms_cfg_loaded) return;
+	g_ms_cfg_loaded = true;
+#if ENABLE_LITTLEFS
+	if (!lfs_present()) {
+		init_lfs(0);
+	}
+	if (!lfs_present()) return;
+	lfs_file_t f;
+	if (lfs_file_open(&lfs, &f, MS_CFG_FILE, LFS_O_RDONLY) >= 0) {
+		char buf[256];
+		memset(buf, 0, sizeof(buf));
+		lfs_ssize_t n = lfs_file_read(&lfs, &f, buf, sizeof(buf) - 1);
+		lfs_file_close(&lfs, &f);
+		if (n > 0) {
+			char* line = strtok(buf, "\r\n");
+			while (line) {
+				if (strncmp(line, "url=", 4) == 0) {
+					strncpy(g_ms_server_url, line + 4, sizeof(g_ms_server_url) - 1);
+					g_ms_server_url[sizeof(g_ms_server_url) - 1] = 0;
+				}
+				else if (strncmp(line, "unitF=", 6) == 0) g_lcd_unit_f = (atoi(line + 6) != 0);
+				else if (strncmp(line, "checkSec=", 9) == 0) { int v = atoi(line + 9); if (v >= 15) g_ms_check_sec = v; }
+				else if (strncmp(line, "reportSec=", 10) == 0) { int v = atoi(line + 10); if (v >= 30) g_ms_report_sec = v; }
+				else if (strncmp(line, "deltaTx10=", 10) == 0) { int v = atoi(line + 10); if (v >= 1) g_ms_delta_t_x10 = v; }
+				else if (strncmp(line, "deltaHx10=", 10) == 0) { int v = atoi(line + 10); if (v >= 5) g_ms_delta_h_x10 = v; }
+				else if (strncmp(line, "sleepEn=", 8) == 0) g_ms_sleep_en = (atoi(line + 8) != 0) ? 1 : 0;
+				line = strtok(NULL, "\r\n");
+			}
+			addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "MeraSense cfg loaded: url=%s unit=%s check=%d report=%d sleep=%d",
+				g_ms_server_url, g_lcd_unit_f ? "F" : "C", g_ms_check_sec, g_ms_report_sec, g_ms_sleep_en);
+		}
+	}
+#endif
+}
+
+const char* MeraSense_GetServerUrl(void) {
+	merasense_load_cfg();
+	return g_ms_server_url;
+}
+
+int MeraSense_SetServerUrl(const char* url) {
+	merasense_load_cfg();
+	if (!url) return 0;
+	if (strcmp(g_ms_server_url, url) == 0) return 0;
+	strncpy(g_ms_server_url, url, sizeof(g_ms_server_url) - 1);
+	g_ms_server_url[sizeof(g_ms_server_url) - 1] = 0;
+	merasense_save_cfg();
+	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "MeraSense server URL saved: %s", g_ms_server_url);
+	g_ms_boot_pushed = false;
+	return 1;
+}
 
 #define BL55073_I2C_ADDR (0x3E << 1)
 
@@ -192,6 +332,200 @@ static void bl55073_update(float temp_c, float hum) {
 	Soft_I2C_Stop(&g_softI2C);
 }
 
+static void merasense_handle_piggyback(const char* json) {
+	int changed = 0;
+	int val = 0;
+	if (ms_parse_int_field(json, "unitF", &val)) {
+		bool nf = (val != 0);
+		if (nf != g_lcd_unit_f) {
+			g_lcd_unit_f = nf;
+			changed = 1;
+			bl55073_update(g_temp, g_humid);
+		}
+	}
+	if (ms_parse_int_field(json, "checkSec", &val) && val >= 15 && val != g_ms_check_sec) {
+		g_ms_check_sec = val; changed = 1;
+	}
+	if (ms_parse_int_field(json, "reportSec", &val) && val >= 30 && val != g_ms_report_sec) {
+		g_ms_report_sec = val; changed = 1;
+	}
+	if (ms_parse_float_x10(json, "deltaT", &val) && val >= 1 && val != g_ms_delta_t_x10) {
+		g_ms_delta_t_x10 = val; changed = 1;
+	}
+	if (ms_parse_float_x10(json, "deltaH", &val) && val >= 5 && val != g_ms_delta_h_x10) {
+		g_ms_delta_h_x10 = val; changed = 1;
+	}
+	if (ms_parse_int_field(json, "sleep", &val)) {
+		int ns = (val != 0) ? 1 : 0;
+		if (ns != g_ms_sleep_en) {
+			g_ms_sleep_en = ns; changed = 1;
+		}
+	}
+	if (ms_parse_int_field(json, "stayAwakeSec", &val) && val > 0) {
+		g_ms_stay_awake_s = val;
+		addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "MeraSense piggyback stayAwake=%ds", val);
+	}
+	char ota[160];
+	ota[0] = 0;
+	if (ms_parse_str_field(json, "otaUrl", ota, sizeof(ota)) && ota[0] != 0) {
+		strncpy(g_ms_pending_ota, ota, sizeof(g_ms_pending_ota) - 1);
+		g_ms_pending_ota[sizeof(g_ms_pending_ota) - 1] = 0;
+		addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "MeraSense piggyback OTA queued: %s", g_ms_pending_ota);
+	}
+	if (changed) {
+		merasense_save_cfg();
+		addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "MeraSense cfg synced: unit=%s check=%d report=%d sleep=%d",
+			g_lcd_unit_f ? "F" : "C", g_ms_check_sec, g_ms_report_sec, g_ms_sleep_en);
+	}
+}
+
+#if ENABLE_SEND_POSTANDGET
+static int merasense_http_cb(httprequest_t* request) {
+	if (!request) return 0;
+	if (request->state == 0) {
+		g_ms_resp_len = 0;
+		g_ms_resp_buf[0] = 0;
+	}
+	else if (request->state == 1) {
+		int n = (int)request->client_data.response_buf_filled;
+		if (n > 0 && request->client_data.response_buf) {
+			int space = (int)sizeof(g_ms_resp_buf) - 1 - g_ms_resp_len;
+			if (n > space) n = space;
+			if (n > 0) {
+				memcpy(g_ms_resp_buf + g_ms_resp_len, request->client_data.response_buf, n);
+				g_ms_resp_len += n;
+				g_ms_resp_buf[g_ms_resp_len] = 0;
+			}
+		}
+	}
+	else if (request->state == 2) {
+		g_ms_push_busy = false;
+		if (g_ms_resp_len > 0 && strstr(g_ms_resp_buf, "\"ok\":true")) {
+			merasense_handle_piggyback(g_ms_resp_buf);
+		}
+		else {
+			addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "MeraSense push resp (%d): %s", request->client.response_code, g_ms_resp_buf);
+		}
+	}
+	else if (request->state < 0) {
+		g_ms_push_busy = false;
+		addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "MeraSense push err state=%d", request->state);
+	}
+	return 0;
+}
+
+static int ms_extract_port(const char* url) {
+	const char* p = strstr(url, "://");
+	p = p ? (p + 3) : url;
+	const char* slash = strchr(p, '/');
+	const char* colon = strchr(p, ':');
+	if (colon && (!slash || colon < slash)) {
+		int port = atoi(colon + 1);
+		if (port > 0 && port < 65536) return port;
+	}
+	return (strncmp(url, "https://", 8) == 0) ? 443 : 80;
+}
+
+static void merasense_push_now(const char* wake_reason) {
+	merasense_load_cfg();
+	if (g_ms_server_url[0] == 0) return;
+	if (!Main_HasWiFiConnected()) return;
+	if (g_ms_push_busy) return;
+
+	uint8_t mac[6] = { 0 };
+	WiFI_GetMacAddress((char*)mac);
+
+	int post_len = 256;
+	char* post = (char*)os_malloc(post_len);
+	char* url = (char*)os_malloc(strlen(g_ms_server_url) + 1);
+	char* resp = (char*)os_malloc(384);
+	httprequest_t* req = (httprequest_t*)os_malloc(sizeof(httprequest_t));
+	if (!post || !url || !resp || !req) {
+		if (post) os_free(post);
+		if (url) os_free(url);
+		if (resp) os_free(resp);
+		if (req) os_free(req);
+		return;
+	}
+	memset(req, 0, sizeof(httprequest_t));
+	memset(resp, 0, 384);
+	strcpy(url, g_ms_server_url);
+
+	snprintf(post, post_len,
+		"{\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"temp\":%.1f,\"hum\":%.1f,\"bat\":%d,\"batMv\":%d,\"unit\":\"%s\",\"fw\":\"MeraSense-2.0\",\"wake\":\"%s\"}",
+		mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+		g_temp, g_humid, g_bat_pct, g_bat_mv,
+		g_lcd_unit_f ? "F" : "C",
+		wake_reason ? wake_reason : "timer");
+
+	req->url = url;
+	req->port = ms_extract_port(url);
+	req->method = HTTPCLIENT_POST;
+	req->timeout = 5000;
+	req->data_callback = merasense_http_cb;
+	req->flags = HTTPREQUEST_FLAG_FREE_SELFONDONE | HTTPREQUEST_FLAG_FREE_URLONDONE |
+		HTTPREQUEST_FLAG_FREE_POST_BUF | HTTPREQUEST_FLAG_FREE_RESPONSEBUF;
+	req->client_data.post_buf = post;
+	req->client_data.post_buf_len = (uint32_t)strlen(post);
+	req->client_data.post_content_type = "application/json";
+	req->client_data.response_buf = resp;
+	req->client_data.response_buf_len = 384;
+
+	g_ms_push_busy = true;
+	g_ms_push_timer_s = 0;
+	int rc = HTTPClient_Async_SendGeneric(req);
+	if (rc != 0) {
+		g_ms_push_busy = false;
+		addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "MeraSense HTTP start failed rc=%d", rc);
+	}
+}
+#else
+static void merasense_push_now(const char* wake_reason) { (void)wake_reason; }
+#endif
+
+commandResult_t MS_UrlCmd(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	merasense_load_cfg();
+	Tokenizer_TokenizeString(args, 0);
+	if (Tokenizer_GetArgsCount() >= 1) {
+		const char* u = Tokenizer_GetArg(0);
+		if (strcmp(u, "clear") == 0) u = "";
+		MeraSense_SetServerUrl(u);
+		if (u[0] != 0) merasense_push_now("cfg");
+	}
+	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "MS_Url: %s", g_ms_server_url);
+	return CMD_RES_OK;
+}
+
+commandResult_t MS_PushCmd(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	merasense_read_battery();
+	SHT3X_Measurecmd();
+	merasense_push_now("manual");
+	return CMD_RES_OK;
+}
+
+commandResult_t MS_ConfigCmd(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	merasense_load_cfg();
+	Tokenizer_TokenizeString(args, 0);
+	if (Tokenizer_GetArgsCount() >= 5) {
+		int cs = Tokenizer_GetArgInteger(0);
+		int rs = Tokenizer_GetArgInteger(1);
+		float dt = Tokenizer_GetArgFloat(2);
+		float dh = Tokenizer_GetArgFloat(3);
+		int sl = Tokenizer_GetArgInteger(4);
+		if (cs >= 15) g_ms_check_sec = cs;
+		if (rs >= 30) g_ms_report_sec = rs;
+		if (dt >= 0.1f) g_ms_delta_t_x10 = (int)(dt * 10.0f + 0.5f);
+		if (dh >= 0.5f) g_ms_delta_h_x10 = (int)(dh * 10.0f + 0.5f);
+		g_ms_sleep_en = (sl != 0) ? 1 : 0;
+		merasense_save_cfg();
+	}
+	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "MS_Status url=%s unit=%s check=%d report=%d dT=%d.%d dH=%d.%d sleep=%d",
+		g_ms_server_url, g_lcd_unit_f ? "F" : "C", g_ms_check_sec, g_ms_report_sec,
+		g_ms_delta_t_x10 / 10, g_ms_delta_t_x10 % 10,
+		g_ms_delta_h_x10 / 10, g_ms_delta_h_x10 % 10, g_ms_sleep_en);
+	return CMD_RES_OK;
+}
+
 static void merasense_wifi_reset_to_ap(void) {
 	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "MeraSense: 5s dual-button Wi-Fi reset -> AP setup mode!");
 	if (g_lcd_ok) {
@@ -228,6 +562,7 @@ commandResult_t SHT3X_LCDUnitCmd(const void* context, const char* cmd, const cha
 		g_lcd_unit_f = (Tokenizer_GetArgInteger(0) != 0);
 	}
 	bl55073_update(g_temp, g_humid);
+	merasense_save_cfg();
 	addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "LCD unit: %s", g_lcd_unit_f ? "F" : "C");
 	return CMD_RES_OK;
 }
@@ -722,6 +1057,7 @@ void SHT3X_Init() {
 		if (g_is_sht4x) {
 			addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "Detected Sensirion SHT4x! SN=%02X%02X%02X%02X", sn[0], sn[1], sn[3], sn[4]);
 		}
+		merasense_load_cfg();
 		g_lcd_ok = bl55073_init(true);
 		addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "BL55073 LCD init: %s", g_lcd_ok ? "OK" : "not found");
 		HAL_PIN_Setup_Input_Pulldown(32); // SW1 right button (active-HIGH 3.3V)
@@ -793,13 +1129,37 @@ void SHT3X_Init() {
 	CMD_RegisterCommand("LCD_ToggleUnit", SHT3X_LCDToggleUnitCmd, NULL);
 	CMD_RegisterCommand("SHT_MeasureBat", SHT3X_MeasureBatCmd, NULL);
 	CMD_RegisterCommand("WiFi_ResetAP", SHT3X_WiFiResetAPCmd, NULL);
+	CMD_RegisterCommand("MS_Url", MS_UrlCmd, NULL);
+	CMD_RegisterCommand("MS_Push", MS_PushCmd, NULL);
+	CMD_RegisterCommand("MS_Config", MS_ConfigCmd, NULL);
+	CMD_RegisterCommand("MS_Status", MS_ConfigCmd, NULL);
 }
 void SHT3X_OnEverySecond()
 {
+	if (g_ms_pending_ota[0] != 0) {
+		char ota_cmd[180];
+		snprintf(ota_cmd, sizeof(ota_cmd), "ota_http %s", g_ms_pending_ota);
+		g_ms_pending_ota[0] = 0;
+		CMD_ExecuteCommand(ota_cmd, 0);
+	}
+
+	if (g_ms_stay_awake_s > 0) g_ms_stay_awake_s--;
+
 	g_bat_timer_s++;
 	if (g_bat_timer_s >= 60) {
 		g_bat_timer_s = 0;
 		merasense_read_battery();
+	}
+
+	if (g_ms_server_url[0] != 0 && Main_HasWiFiConnected()) {
+		g_ms_push_timer_s++;
+		if (!g_ms_boot_pushed && g_ms_push_timer_s >= 5) {
+			g_ms_boot_pushed = true;
+			merasense_push_now("boot");
+		}
+		else if (g_ms_push_timer_s >= 60) {
+			merasense_push_now("timer");
+		}
 	}
 
 	if (Main_IsOpenAccessPointMode() && !g_combo_blinking) {
@@ -875,12 +1235,16 @@ void SHT3X_RunQuickTick()
 			if (g_sw1_ms >= 30 && g_sw1_ms < 2000) {
 				g_lcd_unit_f = !g_lcd_unit_f;
 				bl55073_update(g_temp, g_humid);
+				merasense_save_cfg();
 				addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SW1(P32) release -> LCD unit %s", g_lcd_unit_f ? "F" : "C");
+				merasense_push_now("sw1");
 			}
 			if (g_sw2_ms >= 30 && g_sw2_ms < 2000) {
-				addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SW2(P34) release -> manual measure + bat");
+				addLogAdv(LOG_INFO, LOG_FEATURE_SENSOR, "SW2(P34) release -> manual measure + bat + push");
+				g_ms_stay_awake_s = 30;
 				merasense_read_battery();
 				SHT3X_Measurecmd();
+				merasense_push_now("sw2");
 			}
 		}
 		g_combo_active = false;
