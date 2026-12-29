@@ -232,6 +232,9 @@ int http_fn_pmntp(http_request_t* request) {
 // If given bit is set, then given channel is hidden
 extern int g_hiddenChannels;
 
+extern const char* MeraSense_GetServerUrl(void);
+extern int MeraSense_SetServerUrl(const char* url);
+
 int http_fn_index(http_request_t* request) {
 	int j, i, ch1, ch2;
 	char tmpA[128];
@@ -264,6 +267,19 @@ int http_fn_index(http_request_t* request) {
 	if (!http_getArg(request->url, "state", tmpA, sizeof(tmpA))) {
 		// full update - include header
 		http_html_start(request, NULL);
+
+#if PLATFORM_ARMINO && ENABLE_DRIVER_SHT3X
+		if (Main_IsOpenAccessPointMode()) {
+			poststr(request, "<div style=\"border:2px solid #0284c7;border-radius:10px;padding:14px;margin:10px 0;background:#f0f9ff;color:#0f172a;\">");
+			poststr(request, "<h2 style=\"margin:0 0 8px;color:#0369a1;\">MeraSense Sens&ouml;r Kurulumu</h2>");
+			poststr(request, "<p style=\"margin:0 0 10px;font-size:13px;\">Wi-Fi bilgilerinizi ve MeraSense sunucu adresini girip kaydedin. Cihaz otomatik yeniden ba&#351;lay&#305;p panele ba&#287;lanacakt&#305;r.</p>");
+			poststr(request, "<form action=\"/cfg_wifi_set\">");
+			add_label_text_field(request, "Wi-Fi Ad&imath; (SSID)", "ssid", CFG_GetWiFiSSID(), "");
+			add_label_password_field(request, "Wi-Fi &Scedil;ifresi", "pass", CFG_GetWiFiPass(), "<br>");
+			add_label_text_field(request, "MeraSense Sunucu URL", "ms_url", MeraSense_GetServerUrl(), "<br><small style=\"color:#475569;\">&Ouml;rn: http://192.168.2.39:3456/api/ingest</small>");
+			poststr(request, "<br><br><input type=\"submit\" value=\"Kaydet ve Ba&#287;lan\" style=\"background:#0284c7;color:#fff;border:0;padding:10px 18px;border-radius:8px;font-weight:bold;cursor:pointer;\"></form></div>");
+		}
+#endif
 
 		poststr(request, "<div id=\"changed\">");
 #if defined(PLATFORM_BEKEN) || defined(WINDOWS) || defined(PLATFORM_ARMINO)
@@ -1812,6 +1828,10 @@ int http_fn_cfg_wifi(http_request_t* request) {
 	poststr_h2(request, "Use this to connect to your WiFi");
 	add_label_text_field(request, "SSID", "ssid", CFG_GetWiFiSSID(), "<form action=\"/cfg_wifi_set\">");
 	add_label_password_field(request, "", "pass", CFG_GetWiFiPass(), "<br>Password<span  style=\"float:right;\"><input type=\"checkbox\" onclick=\"e=getElement('pass');if(this.checked){e.type='text'}else e.type='password'\" > enable clear text password</span>");
+#if PLATFORM_ARMINO && ENABLE_DRIVER_SHT3X
+	poststr_h2(request, "MeraSense Sunucu Ayarlari");
+	add_label_text_field(request, "Sunucu Push URL", "ms_url", MeraSense_GetServerUrl(), "<br><small>Orn: http://192.168.2.39:3456/api/ingest</small>");
+#endif
 	poststr_h2(request, "Alternate WiFi (used when first one is not responding)");
 	poststr(request, "Note: It is possible to retain used SSID using command setStartupSSIDChannel in early.bat");
 #ifndef PLATFORM_BEKEN
@@ -1904,6 +1924,12 @@ int http_fn_cfg_wifi_set(http_request_t* request) {
 	if (http_getArg(request->url, "pass2", tmpA, sizeof(tmpA))) {
 		bChanged |= CFG_SetWiFiPass2(tmpA);
 	}
+#if PLATFORM_ARMINO && ENABLE_DRIVER_SHT3X
+	if (http_getArg(request->url, "ms_url", tmpA, sizeof(tmpA))) {
+		bChanged |= MeraSense_SetServerUrl(tmpA);
+		poststr(request, "<p>MeraSense Sunucu URL kaydedildi.</p>");
+	}
+#endif
 #if ALLOW_WEB_PASSWORD
 	if (http_getArg(request->url, "web_admin_password_enabled", tmpA, sizeof(tmpA))) {
 		int web_password_enabled = atoi(tmpA);
