@@ -362,7 +362,13 @@ int HAL_SetupWiFiOpenAccessPoint(const char* ssid)
 	strcpy(ip4_config.gateway, "192.168.4.1");
 	strcpy(ip4_config.dns, "192.168.4.1");
 	bk_netif_set_ip4_config(NETIF_IF_AP, &ip4_config);
-	strcpy((char*)ap_config.ssid, ssid);
+	{
+		uint8_t mac_ap[6] = { 0 };
+		char ms_ssid[32];
+		WiFI_GetMacAddress((char*)mac_ap);
+		snprintf(ms_ssid, sizeof(ms_ssid), "MeraSense_%02X%02X", mac_ap[4], mac_ap[5]);
+		strcpy((char*)ap_config.ssid, ms_ssid);
+	}
 	bk_wifi_ap_set_config(&ap_config);
 	bk_wifi_ap_start();
 	g_bOpenAccessPointMode = 1;
